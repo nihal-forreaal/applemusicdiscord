@@ -1,95 +1,41 @@
-# Apple Music Discord Bridge
+# Apple Music on Discord
 
-A high-performance, ultra-lightweight macOS CLI daemon that bridges Apple Music metadata to Discord Rich Presence.
+`am-bridge` shows the song you’re playing in Apple Music on your Discord profile, along with the artist, album cover, and time remaining. Pause the song and the activity disappears on the next check.
 
-![Go](https://img.shields.io/badge/Go-1.25.4+-00ADD8?style=flat&logo=go)
-![macOS](https://img.shields.io/badge/macOS-11+-000000?style=flat&logo=apple)
+## Download for macOS 12 or later
 
-## Features
+[Apple Silicon (M-series)](https://github.com/nihal-forreaal/applemusicdiscord/releases/download/v1.0.0/am-bridge-v1.0.0-macOS-Apple-Silicon.tar.gz) · [Intel](https://github.com/nihal-forreaal/applemusicdiscord/releases/download/v1.0.0/am-bridge-v1.0.0-macOS-Intel.tar.gz) · [Release notes and checksums](https://github.com/nihal-forreaal/applemusicdiscord/releases/tag/v1.0.0)
 
-- 🎵 **"Listening to" Badge** - Uses Discord Activity Type 2 for native Spotify-like appearance
-- 🖼️ **Album Artwork** - Fetches high-resolution (600x600) artwork from iTunes Search API
-- ⚡ **Progress Bar** - Resyncs the end time after seeks and repeats
-- 💾 **In-Memory Cache** - Avoids redundant API calls for repeated tracks
-- 🔄 **Graceful Shutdown** - Clears Discord status before exit (Ctrl+C)
-- 📦 **~5MB Binary** - No CGO, pure Go with minimal dependencies
+If you’re unsure which download to pick, check **Apple menu → About This Mac**.
 
-## Installation
+1. Open the Discord desktop app and play a song in Music.
+2. Double-click the downloaded archive to unpack it.
+3. Open Terminal, drag the extracted `am-bridge` file into the window, and press Return.
+4. Allow access to Music and System Events if macOS asks.
 
-### Prerequisites
-- macOS 11+
-- Go 1.25.4+
-- Discord desktop app running
-- A Discord Application ID from [Discord Developer Portal](https://discord.com/developers/applications)
+Leave Terminal open while you listen. Press **Control-C** to stop sharing.
 
-### Build
+The downloads include a Discord application ID. You only need Go if you build from source. The binaries aren’t signed with an Apple Developer ID or notarized, so macOS may block them.
 
-```bash
-# Clone the repository
+## If your song doesn’t show up
+
+The bridge checks Music every 10 seconds. If you’ve waited that long, check that Discord’s desktop app is running and activity sharing is enabled. On your Mac, check **Privacy & Security → Automation** for Terminal’s access to Music and System Events.
+
+Album art can take an extra check to appear. The bridge sends the artist and album name to Apple’s iTunes Search API to find the cover. Playback details go to the local Discord app.
+
+## Build from source
+
+With Go 1.25.4 or later installed, run
+
+```sh
 git clone https://github.com/nihal-forreaal/applemusicdiscord.git
 cd applemusicdiscord
-
-# Update Discord App ID in main.go
-# DiscordAppID = "YOUR_APP_ID"
-
-# Build optimized binary
-go build -ldflags="-s -w" -o am-bridge
-
-# Run
+go build -o am-bridge .
 ./am-bridge
 ```
 
-## Configuration
-
-To install as a login service, run `./install.sh` from the repository root as your normal macOS user.
-
-Edit `main.go` to customize:
-
-```go
-const (
-    DiscordAppID = "YOUR_DISCORD_APP_ID"  // Required
-    PollInterval = 10 * time.Second       // How often to check Apple Music
-    APITimeout   = 15 * time.Second       // iTunes API timeout
-)
-```
-
-## How It Works
-
-```
-┌─────────────┐     osascript      ┌─────────────┐
-│ Apple Music │ ◄────────────────► │  our-app    │
-└─────────────┘                    └──────┬──────┘
-                                          │
-                    iTunes API            │       Discord IPC
-                   (artwork fetch)        │        (socket)
-                          ▼               ▼
-                   ┌─────────────┐  ┌─────────────┐
-                   │  Apple CDN  │  │   Discord   │
-                   └─────────────┘  └─────────────┘
-```
-
-1. Polls Apple Music every 10 seconds via AppleScript
-2. Detects state changes: Playing → Paused → Not Running
-3. Fetches album artwork from iTunes Search API (cached)
-4. Updates Discord Rich Presence with Activity Type 2 (Listening)
-
-## Architecture Highlights
-
-| Feature | Implementation |
-|---------|---------------|
-| **No CGO** | Pure Go, easy cross-compilation |
-| **Single Binary** | `discord/client.go` embedded, no external deps at runtime |
-| **Efficient Polling** | Uses `time.Ticker` + `select` for non-blocking loop |
-| **Progress Bar** | Discord animates between playback changes |
-| **Artwork Proxy** | Uses iTunes URL directly; Discord proxies images |
-
-
-## Contributing
-
-See [FUTURE_ROADMAP.md](FUTURE_ROADMAP.md) for planned improvements.
+To start the bridge at login, stop the Terminal copy and run `./install.sh` from the repository. It builds the binary in `~/.local/bin` and installs a LaunchAgent for your account. Logs go to `/tmp/am-bridge.log`.
 
 ## License
 
-Original code is available under the [MIT License](LICENSE).
-The Discord client includes code adapted from [rich-go](https://github.com/hugolgst/rich-go)
-under its [MIT license](discord/LICENSE).
+[MIT](LICENSE). The Discord client includes code adapted from [rich-go](https://github.com/hugolgst/rich-go) under its [MIT license](discord/LICENSE).
