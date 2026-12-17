@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"time"
@@ -24,13 +25,13 @@ const (
 
 // Activity holds the data for discord rich presence
 type Activity struct {
-	Type       int        // Activity type (0=Playing, 2=Listening, etc.)
-	Details    string     // What the player is currently doing
-	State      string     // The user's current party status
-	LargeImage string     // Large image URL or asset key
-	LargeText  string     // Text displayed when hovering over large image
-	SmallImage string     // Small image URL or asset key
-	SmallText  string     // Text displayed when hovering over small image
+	Type       int    // Activity type (0=Playing, 2=Listening, etc.)
+	Details    string // What the player is currently doing
+	State      string // The user's current party status
+	LargeImage string // Large image URL or asset key
+	LargeText  string // Text displayed when hovering over large image
+	SmallImage string // Small image URL or asset key
+	SmallText  string // Text displayed when hovering over small image
 	Timestamps *Timestamps
 	Buttons    []*Button
 }
@@ -49,7 +50,7 @@ type Button struct {
 
 // Internal payload structures
 type handshake struct {
-	V        string `json:"v"`
+	V        int    `json:"v"`
 	ClientId string `json:"client_id"`
 }
 
@@ -65,12 +66,12 @@ type args struct {
 }
 
 type payloadActivity struct {
-	Type       int               `json:"type"` // This is the key addition!
-	Details    string            `json:"details,omitempty"`
-	State      string            `json:"state,omitempty"`
-	Assets     payloadAssets     `json:"assets,omitempty"`
+	Type       int                `json:"type"` // This is the key addition!
+	Details    string             `json:"details,omitempty"`
+	State      string             `json:"state,omitempty"`
+	Assets     payloadAssets      `json:"assets,omitempty"`
 	Timestamps *payloadTimestamps `json:"timestamps,omitempty"`
-	Buttons    []*payloadButton  `json:"buttons,omitempty"`
+	Buttons    []*payloadButton   `json:"buttons,omitempty"`
 }
 
 type payloadAssets struct {
@@ -90,67 +91,155 @@ type payloadButton struct {
 	Url   string `json:"url,omitempty"`
 }
 
-// Client manages the Discord RPC connection
+const rpcTimeout = 5 * time.Second
+
+type response struct {
+	Event string `json:"evt"`
+	Nonce string `json:"nonce"`
+}
+
+// Client serializes activity requests on the polling goroutine.
 type Client struct {
 	clientID string
 	conn     net.Conn
-	logged   bool
+	replies  chan response
+	done     chan struct{}
 }
 
-// NewClient creates a new Discord RPC client
-func NewClient(clientID string) *Client {
-	return &Client{
-		clientID: clientID,
+func NewClient(id string) *Client { return &Client{clientID: id} }
+
+func (c *Client) Connected() bool {
+	if c.conn == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+		return true
 	}
 }
 
-// Login connects to Discord RPC
 func (c *Client) Login() error {
-	if c.logged {
+	if c.Connected() {
 		return nil
 	}
-
-	// Find Discord socket
+	c.Logout()
 	conn, err := openSocket()
 	if err != nil {
-		return fmt.Errorf("failed to connect to Discord: %w", err)
-	}
-	c.conn = conn
-
-	// Send handshake
-	payload, err := json.Marshal(handshake{"1", c.clientID})
-	if err != nil {
 		return err
 	}
-
-	if err := c.send(0, payload); err != nil {
+	if err = c.start(conn); err != nil {
+		conn.Close()
 		return err
 	}
-
-	// Read response (we don't parse it, just confirm connection)
-	if _, err := c.receive(); err != nil {
-		return fmt.Errorf("handshake failed: %w", err)
-	}
-
-	c.logged = true
 	return nil
 }
 
-// Logout disconnects from Discord RPC
+func (c *Client) start(conn net.Conn) error {
+	if err := conn.SetDeadline(time.Now().Add(rpcTimeout)); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(handshake{1, c.clientID})
+	if err != nil {
+		return err
+	}
+	if err = send(conn, 0, payload); err != nil {
+		return err
+	}
+	op, data, err := receive(conn)
+	if err != nil {
+		return fmt.Errorf("handshake: %w", err)
+	}
+	var ready response
+	if op != 1 || json.Unmarshal(data, &ready) != nil || ready.Event != "READY" {
+		return fmt.Errorf("Discord rejected handshake")
+	}
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
+	c.conn = conn
+	c.replies = make(chan response, 1)
+	c.done = make(chan struct{})
+	go readReplies(conn, c.replies, c.done)
+	return nil
+}
+
+// Drain replies and detect a Discord restart even during an unchanged track.
+func readReplies(conn net.Conn, replies chan<- response, done chan<- struct{}) {
+	defer close(done)
+	defer conn.Close()
+	for {
+		op, data, err := receive(conn)
+		if err != nil {
+			return
+		}
+		switch op {
+		case 1:
+			var r response
+			if json.Unmarshal(data, &r) != nil {
+				return
+			}
+			if r.Nonce != "" {
+				select {
+				case replies <- r:
+				default:
+					return
+				}
+			}
+		case 3:
+			if send(conn, 4, data) != nil {
+				return
+			}
+		case 2:
+			return
+		}
+	}
+}
+
 func (c *Client) Logout() {
 	if c.conn != nil {
 		c.conn.Close()
 		c.conn = nil
 	}
-	c.logged = false
+}
+
+func (c *Client) request(activity *payloadActivity) error {
+	if !c.Connected() {
+		return fmt.Errorf("Discord disconnected")
+	}
+	id := nonce()
+	payload, err := json.Marshal(frame{Cmd: "SET_ACTIVITY", Args: args{os.Getpid(), activity}, Nonce: id})
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(rpcTimeout)
+	if err = c.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	if err = send(c.conn, 1, payload); err != nil {
+		return err
+	}
+	if err = c.conn.SetWriteDeadline(time.Time{}); err != nil {
+		return err
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return fmt.Errorf("Discord disconnected")
+	case <-timer.C:
+		return fmt.Errorf("Discord response timed out")
+	case r := <-c.replies:
+		if r.Nonce != id || r.Event == "ERROR" {
+			return fmt.Errorf("Discord rejected activity")
+		}
+		return nil
+	}
 }
 
 // SetActivity updates the Discord Rich Presence
 func (c *Client) SetActivity(activity Activity) error {
-	if !c.logged {
-		return fmt.Errorf("not logged in")
-	}
-
 	// Map activity to payload
 	pa := &payloadActivity{
 		Type:    activity.Type,
@@ -183,65 +272,32 @@ func (c *Client) SetActivity(activity Activity) error {
 		})
 	}
 
-	payload, err := json.Marshal(frame{
-		Cmd:   "SET_ACTIVITY",
-		Args:  args{os.Getpid(), pa},
-		Nonce: nonce(),
-	})
-	if err != nil {
-		return err
-	}
-
-	return c.send(1, payload)
+	return c.request(pa)
 }
 
-// ClearActivity clears the current presence
-func (c *Client) ClearActivity() error {
-	if !c.logged {
-		return nil
-	}
+func (c *Client) ClearActivity() error { return c.request(nil) }
 
-	payload, err := json.Marshal(frame{
-		Cmd:   "SET_ACTIVITY",
-		Args:  args{Pid: os.Getpid(), Activity: nil},
-		Nonce: nonce(),
-	})
-	if err != nil {
-		return err
-	}
-
-	return c.send(1, payload)
+func send(conn net.Conn, opcode uint32, payload []byte) error {
+	frame := make([]byte, 8+len(payload))
+	binary.LittleEndian.PutUint32(frame, opcode)
+	binary.LittleEndian.PutUint32(frame[4:], uint32(len(payload)))
+	copy(frame[8:], payload)
+	_, err := conn.Write(frame)
+	return err
 }
 
-// send writes a message to the Discord socket
-func (c *Client) send(opcode uint32, payload []byte) error {
-	header := make([]byte, 8)
-	binary.LittleEndian.PutUint32(header[0:4], opcode)
-	binary.LittleEndian.PutUint32(header[4:8], uint32(len(payload)))
-
-	if _, err := c.conn.Write(header); err != nil {
-		return err
+func receive(conn net.Conn) (uint32, []byte, error) {
+	var header [8]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil {
+		return 0, nil, err
 	}
-	if _, err := c.conn.Write(payload); err != nil {
-		return err
+	length := binary.LittleEndian.Uint32(header[4:])
+	if length > 1<<20 {
+		return 0, nil, fmt.Errorf("oversized Discord frame")
 	}
-	return nil
-}
-
-// receive reads a message from the Discord socket
-func (c *Client) receive() ([]byte, error) {
-	header := make([]byte, 8)
-	if _, err := c.conn.Read(header); err != nil {
-		return nil, err
-	}
-
-	length := binary.LittleEndian.Uint32(header[4:8])
 	data := make([]byte, length)
-	if _, err := c.conn.Read(data); err != nil {
-		return nil, err
-	}
-
-	return data, nil
+	_, err := io.ReadFull(conn, data)
+	return binary.LittleEndian.Uint32(header[:]), data, err
 }
 
 // nonce generates a random nonce for RPC requests
@@ -269,7 +325,7 @@ func openSocket() (net.Conn, error) {
 		}
 		for i := 0; i < 10; i++ {
 			path := fmt.Sprintf("%s/discord-ipc-%d", tmpDir, i)
-			conn, err := net.Dial("unix", path)
+			conn, err := net.DialTimeout("unix", path, rpcTimeout)
 			if err == nil {
 				return conn, nil
 			}

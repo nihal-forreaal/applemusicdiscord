@@ -6,7 +6,7 @@
 //   - Polls macOS Music app via osascript every 10 seconds
 //   - Fetches album artwork from iTunes Search API with in-memory caching
 //   - Uses Discord Activity Type 2 (Listening) for native "Listening to" badge
-//   - Sends EndTimestamp once per track change for efficient progress bar rendering
+//   - Resynchronizes EndTimestamp on playback changes for efficient progress bar rendering
 //
 // Build: go build -ldflags="-s -w" -o am-bridge
 // Run:   ./am-bridge
@@ -14,6 +14,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -227,13 +228,8 @@ func GetCurrentTrack() (*Track, error) {
 // iTunes API Client
 // ============================================================================
 
-// httpClient is a shared client with timeout for all API requests
-var httpClient = &http.Client{
-	Timeout: APITimeout,
-}
-
 // searchITunes performs a single iTunes API search and returns artwork URL if found
-func searchITunes(query string) (string, error) {
+func searchITunes(ctx context.Context, client *http.Client, query string) (string, error) {
 	params := url.Values{}
 	params.Set("term", query)
 	params.Set("media", "music")
@@ -242,7 +238,11 @@ func searchITunes(query string) (string, error) {
 
 	requestURL := fmt.Sprintf("%s?%s", iTunesSearchURL, params.Encode())
 
-	resp, err := httpClient.Get(requestURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -271,7 +271,7 @@ func searchITunes(query string) (string, error) {
 // FetchArtworkURL queries the iTunes Search API to find album artwork
 // Uses multiple fallback search strategies for better hit rate
 // Returns the 600x600 version of the artwork URL
-func FetchArtworkURL(artist, album string) (string, error) {
+func FetchArtworkURL(ctx context.Context, client *http.Client, artist, album string) (string, error) {
 	// Clean up common album name patterns that hurt search
 	cleanAlbum := album
 	// Remove " - Single", " (From ...)" etc.
@@ -283,23 +283,23 @@ func FetchArtworkURL(artist, album string) (string, error) {
 	}
 
 	// Strategy 1: artist + clean album name
-	if url, err := searchITunes(fmt.Sprintf("%s %s", artist, cleanAlbum)); err == nil {
+	if url, err := searchITunes(ctx, client, fmt.Sprintf("%s %s", artist, cleanAlbum)); err == nil {
 		return url, nil
 	}
 
 	// Strategy 2: just the album name (works for well-known albums)
-	if url, err := searchITunes(cleanAlbum); err == nil {
+	if url, err := searchITunes(ctx, client, cleanAlbum); err == nil {
 		return url, nil
 	}
 
 	// Strategy 3: just the artist (will get their most popular album)
-	if url, err := searchITunes(artist); err == nil {
+	if url, err := searchITunes(ctx, client, artist); err == nil {
 		return url, nil
 	}
 
 	// Strategy 4: original album name as fallback
 	if cleanAlbum != album {
-		if url, err := searchITunes(album); err == nil {
+		if url, err := searchITunes(ctx, client, album); err == nil {
 			return url, nil
 		}
 	}
@@ -311,140 +311,94 @@ func FetchArtworkURL(artist, album string) (string, error) {
 // Discord RPC Bridge
 // ============================================================================
 
-// Bridge manages the connection between Apple Music and Discord
+// The polling loop owns bridge state. Only artwork lookups run separately.
+type presenceClient interface {
+	Login() error
+	Logout()
+	Connected() bool
+	SetActivity(discord.Activity) error
+	ClearActivity() error
+}
+
 type Bridge struct {
-	cache     *ArtworkCache
-	client    *discord.Client
-	connected bool
-	lastTrack *Track
-	lastState PlayerState
-	mu        sync.Mutex
+	httpClient    *http.Client
+	cache         *ArtworkCache
+	client        presenceClient
+	lastTrack     *Track
+	lastState     PlayerState
+	end           time.Time
+	sentArtwork   string
+	cancelArtwork context.CancelFunc
 }
 
-// NewBridge creates a new Bridge instance
 func NewBridge() *Bridge {
-	return &Bridge{
-		cache:     NewArtworkCache(),
-		client:    discord.NewClient(DiscordAppID),
-		lastState: StateNotRunning,
+	return &Bridge{httpClient: &http.Client{Timeout: APITimeout}, cache: NewArtworkCache(), client: discord.NewClient(DiscordAppID)}
+}
+
+func (b *Bridge) stopArtwork() {
+	if b.cancelArtwork != nil {
+		b.cancelArtwork()
+		b.cancelArtwork = nil
 	}
 }
 
-// Connect establishes connection to Discord RPC
-func (b *Bridge) Connect() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if b.connected {
-		return nil
-	}
-
-	if err := b.client.Login(); err != nil {
-		return fmt.Errorf("failed to connect to Discord: %w", err)
-	}
-
-	b.connected = true
-	log.Println("✓ Connected to Discord RPC")
-	return nil
-}
-
-// Disconnect closes the Discord RPC connection
-func (b *Bridge) Disconnect() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if !b.connected {
-		return
-	}
-
+func (b *Bridge) disconnect() {
+	b.stopArtwork()
 	b.client.Logout()
-	b.connected = false
-	log.Println("✓ Disconnected from Discord RPC")
+	b.lastTrack = nil
+	b.lastState = StateNotRunning
 }
 
-// ClearPresence removes the current activity from Discord
-func (b *Bridge) ClearPresence() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if !b.connected {
-		return
-	}
-
-	b.client.ClearActivity()
-	log.Println("✓ Cleared Discord presence")
-}
-
-// UpdatePresence updates the Discord Rich Presence with current track info
-func (b *Bridge) UpdatePresence(track *Track, state PlayerState) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if !b.connected {
-		return
-	}
-
-	// Fetch or retrieve cached artwork URL
-	artworkURL := ""
-	if cachedURL, exists := b.cache.Get(track.Artist, track.Album); exists {
-		artworkURL = cachedURL
-	} else {
-		// Fetch synchronously - block until we have artwork
-		// This ensures Discord gets the artwork on first track detection
-		log.Printf("🔍 Fetching artwork for: %s - %s", track.Artist, track.Album)
-		if url, err := FetchArtworkURL(track.Artist, track.Album); err == nil {
-			b.cache.Set(track.Artist, track.Album, url)
-			artworkURL = url
-			log.Printf("📀 Cached artwork: %s", artworkURL)
-		} else {
-			log.Printf("⚠️  Artwork fetch failed: %v", err)
+func (b *Bridge) clear(state PlayerState) {
+	b.stopArtwork()
+	if b.lastState == StatePlaying {
+		if err := b.client.ClearActivity(); err != nil {
+			log.Printf("Clear presence failed: %v", err)
+			b.disconnect()
+			return
 		}
 	}
+	b.lastTrack = nil
+	b.lastState = state
+}
 
-	// Calculate end timestamp for Discord progress bar
-	// Only Discord handles the animation from here
-	remainingSeconds := track.Duration - track.PlayerPosition
-	endTime := time.Now().Add(time.Duration(remainingSeconds) * time.Second)
-
-	// Build the activity with Type 2 = Listening
-	activity := discord.Activity{
-		Type:       discord.ActivityTypeListening, // "Listening to" badge!
-		Details:    track.Name,
-		State:      fmt.Sprintf("by %s", track.Artist),
-		LargeImage: artworkURL,
-		LargeText:  track.Album,
-		Timestamps: &discord.Timestamps{
-			End: &endTime,
-		},
+func (b *Bridge) update(track Track, sampled time.Time) {
+	changed := b.lastTrack == nil || !track.Equals(*b.lastTrack)
+	art, cached := b.cache.Get(track.Artist, track.Album)
+	if changed {
+		b.stopArtwork()
+		if !cached {
+			ctx, cancel := context.WithTimeout(context.Background(), APITimeout)
+			b.cancelArtwork = cancel
+			go func(client *http.Client) {
+				defer cancel()
+				if url, err := FetchArtworkURL(ctx, client, track.Artist, track.Album); err == nil && ctx.Err() == nil {
+					b.cache.Set(track.Artist, track.Album, url)
+				}
+			}(b.httpClient)
+		}
 	}
-
-	if err := b.client.SetActivity(activity); err != nil {
-		log.Printf("⚠️  Failed to update Discord presence: %v", err)
+	// Compare predicted end times so ordinary playback does not trigger a write.
+	end := sampled.Add(time.Duration((track.Duration - track.PlayerPosition) * float64(time.Second)))
+	if !changed && art == b.sentArtwork && end.Sub(b.end).Abs() < 2*time.Second {
 		return
 	}
-
-	log.Printf("🎵 Now playing: %s - %s (%s)", track.Name, track.Artist, track.Album)
-	if artworkURL != "" {
-		log.Printf("🖼️  Artwork URL: %s", artworkURL)
+	activity := discord.Activity{
+		Type: discord.ActivityTypeListening, Details: track.Name, State: "by " + track.Artist,
+		LargeImage: art, LargeText: track.Album, Timestamps: &discord.Timestamps{End: &end},
 	}
+	if err := b.client.SetActivity(activity); err != nil {
+		log.Printf("Update failed: %v", err)
+		b.disconnect()
+		return
+	}
+	b.lastTrack = &track
+	b.lastState = StatePlaying
+	b.end = end
+	b.sentArtwork = art
+	log.Printf("Now playing: %s - %s", track.Name, track.Artist)
 }
 
-// ShouldUpdate determines if a presence update is needed
-func (b *Bridge) ShouldUpdate(track *Track, state PlayerState) bool {
-	// Always update if state changed
-	if state != b.lastState {
-		return true
-	}
-
-	// Update if track changed
-	if b.lastTrack == nil || !track.Equals(*b.lastTrack) {
-		return true
-	}
-
-	return false
-}
-
-// ============================================================================
 // Main Application Loop
 // ============================================================================
 
@@ -453,11 +407,6 @@ func main() {
 	log.Println("🍎 Apple Music Discord Bridge starting...")
 
 	bridge := NewBridge()
-
-	// Connect to Discord (non-fatal, will retry in loop)
-	if err := bridge.Connect(); err != nil {
-		log.Printf("⚠️  Initial Discord connection failed: %v (will retry)", err)
-	}
 
 	// Setup graceful shutdown
 	shutdown := make(chan os.Signal, 1)
@@ -483,8 +432,8 @@ func main() {
 			log.Println("🧹 Cleaning up...")
 
 			// Clear Discord presence before exit
-			bridge.ClearPresence()
-			bridge.Disconnect()
+			bridge.clear(StateNotRunning)
+			bridge.disconnect()
 
 			log.Println("👋 Goodbye!")
 			os.Exit(0)
@@ -494,49 +443,24 @@ func main() {
 
 // pollAndUpdate checks Apple Music state and updates Discord accordingly
 func pollAndUpdate(bridge *Bridge) {
-	// Try to connect if we aren't already
-	if !bridge.connected {
-		if err := bridge.Connect(); err != nil {
-			// Don't log spam every 10s, maybe just debug or silence
-			// We'll keep it silent to avoid log flooding unless we want to debug
-			return 
-		}
-	}
-
-	state, err := GetPlayerState()
-	if err != nil {
-		// Also silence this slightly to avoid log flooding in background
-		// log.Printf("⚠️  Error checking player state: %v", err) 
-		return
-	}
-
-	switch state {
-	case StateNotRunning:
-		if bridge.lastState != StateNotRunning {
-			log.Println("💤 Music app not running")
-			bridge.ClearPresence()
-			bridge.lastState = StateNotRunning
-			bridge.lastTrack = nil
-		}
-
-	case StatePaused:
-		if bridge.lastState != StatePaused {
-			log.Println("⏸️  Playback paused")
-			bridge.ClearPresence()
-			bridge.lastState = StatePaused
-		}
-
-	case StatePlaying:
-		track, err := GetCurrentTrack()
-		if err != nil {
-			log.Printf("⚠️  Error getting track info: %v", err)
+	if !bridge.client.Connected() {
+		bridge.disconnect()
+		if err := bridge.client.Login(); err != nil {
 			return
 		}
-
-		if bridge.ShouldUpdate(track, state) {
-			bridge.UpdatePresence(track, state)
-			bridge.lastTrack = track
-			bridge.lastState = state
-		}
 	}
+	state, err := GetPlayerState()
+	if err != nil {
+		return
+	}
+	if state != StatePlaying {
+		bridge.clear(state)
+		return
+	}
+	track, err := GetCurrentTrack()
+	if err != nil {
+		log.Printf("Error getting track info: %v", err)
+		return
+	}
+	bridge.update(*track, time.Now())
 }

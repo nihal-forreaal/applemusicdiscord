@@ -6,7 +6,7 @@
     <string>com.ahammednibras.am-bridge</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/ahammednibras/.local/bin/am-bridge</string>
+        <string>__BINARY_PATH__</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
