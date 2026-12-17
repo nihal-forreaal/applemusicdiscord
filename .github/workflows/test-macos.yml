@@ -1,0 +1,28 @@
+name: Test macOS bridge
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['**.go', 'go.mod', 'go.sum']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test -v -race -timeout 90s ./...
