@@ -26,7 +26,7 @@ A high-performance, ultra-lightweight macOS CLI daemon that bridges Apple Music 
 
 ```bash
 # Clone the repository
-git clone https://github.com/ahammednibras8/applemusicdiscord.git
+git clone https://github.com/nihal-forreaal/applemusicdiscord.git
 cd applemusicdiscord
 
 # Update Discord App ID in main.go
