@@ -1,0 +1,47 @@
+name: Publish macOS package
+on: workflow_dispatch
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Download and verify the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "am-bridge-$tag-macOS-*.tar.gz" -p SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          for arch in Apple-Silicon Intel; do
+            file="am-bridge-$tag-macOS-$arch.tar.gz"
+            sha256sum "$file" | grep -Fx -f - SHA256SUMS.txt
+          done
+      - name: Install ORAS
+        run: |
+          curl -fsSL https://github.com/oras-project/oras/releases/download/v1.3.0/oras_1.3.0_linux_amd64.tar.gz -o oras.tar.gz
+          echo '6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64  oras.tar.gz' | sha256sum -c -
+          tar -xzf oras.tar.gz oras
+      - name: Publish and verify both Mac downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | ./oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          ref="ghcr.io/$GITHUB_REPOSITORY"
+          ./oras push "$ref:$TAG" \
+            --artifact-type application/vnd.applemusicdiscord.macos.v1 \
+            --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.description=Apple Music Discord Bridge for Apple Silicon and Intel Macs" \
+            --annotation "org.opencontainers.image.licenses=MIT" \
+            "am-bridge-$TAG-macOS-Apple-Silicon.tar.gz:application/gzip" \
+            "am-bridge-$TAG-macOS-Intel.tar.gz:application/gzip" SHA256SUMS.txt:text/plain
+          ./oras pull "$ref:$TAG" -o verify
+          (cd verify && sha256sum -c SHA256SUMS.txt)
+          ./oras tag "$ref:$TAG" latest
