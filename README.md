@@ -4,14 +4,14 @@
 
 ## Download for macOS 12 or later
 
-[Apple Silicon (M-series)](https://github.com/nihal-forreaal/applemusicdiscord/releases/download/v1.0.0/am-bridge-v1.0.0-macOS-Apple-Silicon.tar.gz) · [Intel](https://github.com/nihal-forreaal/applemusicdiscord/releases/download/v1.0.0/am-bridge-v1.0.0-macOS-Intel.tar.gz) · [Release notes and checksums](https://github.com/nihal-forreaal/applemusicdiscord/releases/tag/v1.0.0)
+[Apple Silicon (M-series)](https://github.com/nihal-forreaal/applemusicdiscord/releases/download/v1.0.1/am-bridge-v1.0.1-macOS-Apple-Silicon.tar.gz) · [Intel](https://github.com/nihal-forreaal/applemusicdiscord/releases/download/v1.0.1/am-bridge-v1.0.1-macOS-Intel.tar.gz) · [Release notes and checksums](https://github.com/nihal-forreaal/applemusicdiscord/releases/tag/v1.0.1)
 
 If you’re unsure which download to pick, check **Apple menu → About This Mac**.
 
 1. Open the Discord desktop app and play a song in Music.
 2. Double-click the downloaded archive to unpack it.
 3. Open Terminal, drag the extracted `am-bridge` file into the window, and press Return.
-4. Allow access to Music and System Events if macOS asks.
+4. Allow access to Music if macOS asks.
 
 Leave Terminal open while you listen. Press **Control-C** to stop sharing.
 
@@ -19,9 +19,9 @@ The downloads include a Discord application ID. You only need Go if you build fr
 
 ## If your song doesn’t show up
 
-The bridge checks Music every 10 seconds. If you’ve waited that long, check that Discord’s desktop app is running and activity sharing is enabled. On your Mac, check **Privacy & Security → Automation** for Terminal’s access to Music and System Events.
+The bridge checks Music every 10 seconds. If you’ve waited that long, check that Discord’s desktop app is running and activity sharing is enabled. On your Mac, check **Privacy & Security → Automation** for Terminal’s access to Music.
 
-Album art can take an extra check to appear. The bridge sends the artist and album name to Apple’s iTunes Search API to find the cover. Playback details go to the local Discord app.
+If artwork is missing, the bridge retries every 30 seconds while the song plays. It only uses a cover when the artist and album both match. The bridge sends the artist and album name to Apple’s iTunes Search API to find the cover. Playback details go to the local Discord app.
 
 ## Build from source
 

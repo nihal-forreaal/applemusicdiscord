@@ -9,15 +9,17 @@ import (
 )
 
 type fakeClient struct {
-	online bool
-	fail   bool
-	sent   []discord.Activity
+	cleared int
+	online  bool
+	fail    bool
+	sent    []discord.Activity
 }
 
 func (f *fakeClient) Login() error    { f.online = true; return nil }
 func (f *fakeClient) Logout()         { f.online = false }
 func (f *fakeClient) Connected() bool { return f.online }
 func (f *fakeClient) ClearActivity() error {
+	f.cleared++
 	if f.fail {
 		return errors.New("clear")
 	}

@@ -20,10 +20,10 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
+
 	"os/exec"
 	"os/signal"
-	"strconv"
+
 	"strings"
 	"sync"
 	"syscall"
@@ -94,8 +94,9 @@ func (t Track) Equals(other Track) bool {
 
 // iTunesSearchResult represents the API response structure
 type iTunesSearchResult struct {
-	ResultCount int `json:"resultCount"`
-	Results     []struct {
+	Results []struct {
+		Artist        string `json:"artistName"`
+		Album         string `json:"collectionName"`
 		ArtworkURL100 string `json:"artworkUrl100"`
 	} `json:"results"`
 }
@@ -104,29 +105,26 @@ type iTunesSearchResult struct {
 // Artwork Cache (Thread-Safe)
 // ============================================================================
 
+type albumKey struct{ artist, album string }
+
 // ArtworkCache provides thread-safe caching for iTunes artwork URLs
 type ArtworkCache struct {
 	mu    sync.RWMutex
-	cache map[string]string // key: "artist|album" -> value: artworkUrl600
+	cache map[albumKey]string
 }
 
 // NewArtworkCache creates a new artwork cache instance
 func NewArtworkCache() *ArtworkCache {
 	return &ArtworkCache{
-		cache: make(map[string]string),
+		cache: make(map[albumKey]string),
 	}
-}
-
-// cacheKey generates a unique key for artist/album combination
-func (c *ArtworkCache) cacheKey(artist, album string) string {
-	return artist + "|" + album
 }
 
 // Get retrieves a cached artwork URL if available
 func (c *ArtworkCache) Get(artist, album string) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	url, exists := c.cache[c.cacheKey(artist, album)]
+	url, exists := c.cache[albumKey{artist, album}]
 	return url, exists
 }
 
@@ -134,107 +132,89 @@ func (c *ArtworkCache) Get(artist, album string) (string, bool) {
 func (c *ArtworkCache) Set(artist, album, artworkURL string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cache[c.cacheKey(artist, album)] = artworkURL
+	c.cache[albumKey{artist, album}] = artworkURL
 }
 
 // ============================================================================
-// AppleScript Integration
+// Music automation
 // ============================================================================
 
-// runAppleScript executes an AppleScript and returns the trimmed output
-func runAppleScript(script string) (string, error) {
-	cmd := exec.Command("osascript", "-e", script)
-	output, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(output)), nil
+// JavaScript for Automation serializes numbers independently of macOS locale.
+// Read one snapshot instead of assembling fields with a reserved separator.
+const musicScript = `
+function snapshot(music) {
+    if (!music.running()) return {state: "stopped"};
+    const state = music.playerState();
+    if (state !== "playing") return {state: state};
+    const track = music.currentTrack();
+    return {
+        state: state, name: track.name(), artist: track.artist() || "",
+        album: track.album() || "", duration: track.duration(),
+        playerPosition: music.playerPosition()
+    };
+}
+JSON.stringify(snapshot(Application("Music")));
+`
+
+func readMusic(ctx context.Context) (PlayerState, Track, error) {
+	return runMusicScript(ctx, musicScript)
 }
 
-// GetPlayerState checks if Music app is running and its playback state
-func GetPlayerState() (PlayerState, error) {
-	// Check if Music app is running
-	script := `tell application "System Events" to (name of processes) contains "Music"`
-	result, err := runAppleScript(script)
+func runMusicScript(ctx context.Context, script string) (PlayerState, Track, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", script)
+	cmd.WaitDelay = time.Second
+	data, err := cmd.Output()
+	if ctx.Err() != nil {
+		return StateNotRunning, Track{}, ctx.Err()
+	}
 	if err != nil {
-		return StateNotRunning, err
+		return StateNotRunning, Track{}, err
 	}
+	return parseMusic(data)
+}
 
-	if result != "true" {
-		return StateNotRunning, nil
+func parseMusic(data []byte) (PlayerState, Track, error) {
+	var info struct {
+		State                    string
+		Name, Artist, Album      string
+		Duration, PlayerPosition *float64
 	}
-
-	// Get player state
-	script = `tell application "Music" to player state as string`
-	result, err = runAppleScript(script)
-	if err != nil {
-		return StateNotRunning, err
+	if err := json.Unmarshal(data, &info); err != nil {
+		return StateNotRunning, Track{}, err
 	}
-
-	switch result {
-	case "playing":
-		return StatePlaying, nil
+	switch info.State {
 	case "paused":
-		return StatePaused, nil
+		return StatePaused, Track{}, nil
+	case "playing":
+		if strings.TrimSpace(info.Name) == "" || info.Duration == nil || info.PlayerPosition == nil || *info.Duration <= 0 || *info.PlayerPosition < 0 {
+			return StateNotRunning, Track{}, fmt.Errorf("incomplete Music metadata")
+		}
+		return StatePlaying, Track{Name: info.Name, Artist: info.Artist, Album: info.Album, Duration: *info.Duration, PlayerPosition: *info.PlayerPosition}, nil
 	default:
-		return StateNotRunning, nil
+		return StateNotRunning, Track{}, nil
 	}
-}
-
-// GetCurrentTrack extracts metadata from the currently playing track
-func GetCurrentTrack() (*Track, error) {
-	// Combined AppleScript for efficiency - single osascript call
-	script := `
-		tell application "Music"
-			set trackName to name of current track
-			set trackArtist to artist of current track
-			set trackAlbum to album of current track
-			set trackDuration to duration of current track
-			set playerPos to player position
-			return trackName & "|||" & trackArtist & "|||" & trackAlbum & "|||" & trackDuration & "|||" & playerPos
-		end tell
-	`
-
-	result, err := runAppleScript(script)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get track info: %w", err)
-	}
-
-	parts := strings.Split(result, "|||")
-	if len(parts) != 5 {
-		return nil, fmt.Errorf("unexpected AppleScript output format: %s", result)
-	}
-
-	duration, err := strconv.ParseFloat(parts[3], 64)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse duration: %w", err)
-	}
-
-	position, err := strconv.ParseFloat(parts[4], 64)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse position: %w", err)
-	}
-
-	return &Track{
-		Name:           parts[0],
-		Artist:         parts[1],
-		Album:          parts[2],
-		Duration:       duration,
-		PlayerPosition: position,
-	}, nil
 }
 
 // ============================================================================
 // iTunes API Client
 // ============================================================================
 
-// searchITunes performs a single iTunes API search and returns artwork URL if found
-func searchITunes(ctx context.Context, client *http.Client, query string) (string, error) {
+// FetchArtworkURL accepts only a matching artist and album, even when the
+// search ranks another release first.
+func FetchArtworkURL(ctx context.Context, client *http.Client, artist, album string) (string, error) {
+	artist = strings.TrimSpace(artist)
+	album = strings.TrimSpace(album)
+	if artist == "" || album == "" {
+		return "", fmt.Errorf("missing artist or album")
+	}
+	query := artist + " " + strings.TrimSuffix(album, " - Single")
 	params := url.Values{}
 	params.Set("term", query)
 	params.Set("media", "music")
 	params.Set("entity", "album")
-	params.Set("limit", "1")
+	params.Set("limit", "10")
 
 	requestURL := fmt.Sprintf("%s?%s", iTunesSearchURL, params.Encode())
 
@@ -257,54 +237,12 @@ func searchITunes(ctx context.Context, client *http.Client, query string) (strin
 		return "", err
 	}
 
-	if result.ResultCount == 0 || len(result.Results) == 0 {
-		return "", fmt.Errorf("no results")
-	}
-
-	// Transform 100x100 URL to 600x600 for high resolution
-	artworkURL := result.Results[0].ArtworkURL100
-	artworkURL = strings.Replace(artworkURL, "100x100bb", "600x600bb", 1)
-
-	return artworkURL, nil
-}
-
-// FetchArtworkURL queries the iTunes Search API to find album artwork
-// Uses multiple fallback search strategies for better hit rate
-// Returns the 600x600 version of the artwork URL
-func FetchArtworkURL(ctx context.Context, client *http.Client, artist, album string) (string, error) {
-	// Clean up common album name patterns that hurt search
-	cleanAlbum := album
-	// Remove " - Single", " (From ...)" etc.
-	if idx := strings.Index(cleanAlbum, " - Single"); idx != -1 {
-		cleanAlbum = cleanAlbum[:idx]
-	}
-	if idx := strings.Index(cleanAlbum, " (From"); idx != -1 {
-		cleanAlbum = cleanAlbum[:idx]
-	}
-
-	// Strategy 1: artist + clean album name
-	if url, err := searchITunes(ctx, client, fmt.Sprintf("%s %s", artist, cleanAlbum)); err == nil {
-		return url, nil
-	}
-
-	// Strategy 2: just the album name (works for well-known albums)
-	if url, err := searchITunes(ctx, client, cleanAlbum); err == nil {
-		return url, nil
-	}
-
-	// Strategy 3: just the artist (will get their most popular album)
-	if url, err := searchITunes(ctx, client, artist); err == nil {
-		return url, nil
-	}
-
-	// Strategy 4: original album name as fallback
-	if cleanAlbum != album {
-		if url, err := searchITunes(ctx, client, album); err == nil {
-			return url, nil
+	for _, item := range result.Results {
+		if strings.EqualFold(strings.TrimSpace(item.Artist), artist) && strings.EqualFold(strings.TrimSpace(item.Album), album) && item.ArtworkURL100 != "" {
+			return strings.Replace(item.ArtworkURL100, "100x100bb", "600x600bb", 1), nil
 		}
 	}
-
-	return "", fmt.Errorf("no artwork found for %s - %s", artist, album)
+	return "", fmt.Errorf("no matching album")
 }
 
 // ============================================================================
@@ -321,14 +259,15 @@ type presenceClient interface {
 }
 
 type Bridge struct {
-	httpClient    *http.Client
-	cache         *ArtworkCache
-	client        presenceClient
-	lastTrack     *Track
-	lastState     PlayerState
-	end           time.Time
-	sentArtwork   string
-	cancelArtwork context.CancelFunc
+	httpClient     *http.Client
+	cache          *ArtworkCache
+	client         presenceClient
+	lastTrack      *Track
+	lastState      PlayerState
+	end            time.Time
+	sentArtwork    string
+	cancelArtwork  context.CancelFunc
+	retryArtworkAt time.Time
 }
 
 func NewBridge() *Bridge {
@@ -336,6 +275,7 @@ func NewBridge() *Bridge {
 }
 
 func (b *Bridge) stopArtwork() {
+	b.retryArtworkAt = time.Time{}
 	if b.cancelArtwork != nil {
 		b.cancelArtwork()
 		b.cancelArtwork = nil
@@ -367,16 +307,20 @@ func (b *Bridge) update(track Track, sampled time.Time) {
 	art, cached := b.cache.Get(track.Artist, track.Album)
 	if changed {
 		b.stopArtwork()
-		if !cached {
-			ctx, cancel := context.WithTimeout(context.Background(), APITimeout)
-			b.cancelArtwork = cancel
-			go func(client *http.Client) {
-				defer cancel()
-				if url, err := FetchArtworkURL(ctx, client, track.Artist, track.Album); err == nil && ctx.Err() == nil {
-					b.cache.Set(track.Artist, track.Album, url)
-				}
-			}(b.httpClient)
-		}
+	}
+	// The retry interval exceeds the request deadline. A change of track
+	// cancels the previous lookup and allows a new one immediately.
+	if !cached && track.Artist != "" && track.Album != "" && !sampled.Before(b.retryArtworkAt) {
+		b.stopArtwork()
+		b.retryArtworkAt = sampled.Add(30 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), APITimeout)
+		b.cancelArtwork = cancel
+		go func(client *http.Client) {
+			defer cancel()
+			if url, err := FetchArtworkURL(ctx, client, track.Artist, track.Album); err == nil && ctx.Err() == nil {
+				b.cache.Set(track.Artist, track.Album, url)
+			}
+		}(b.httpClient)
 	}
 	// Compare predicted end times so ordinary playback does not trigger a write.
 	end := sampled.Add(time.Duration((track.Duration - track.PlayerPosition) * float64(time.Second)))
@@ -408,59 +352,38 @@ func main() {
 
 	bridge := NewBridge()
 
-	// Setup graceful shutdown
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, syscall.SIGINT, syscall.SIGTERM)
-
-	// Main polling ticker
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	ticker := time.NewTicker(PollInterval)
 	defer ticker.Stop()
-
-	// Initial poll
-	pollAndUpdate(bridge)
-
-	log.Printf("⏱️  Polling every %v for changes...", PollInterval)
-
-	// Main event loop
-	for {
+	defer bridge.disconnect()
+	defer bridge.clear(StateNotRunning)
+	for ctx.Err() == nil {
+		bridge.poll(ctx, readMusic)
 		select {
 		case <-ticker.C:
-			pollAndUpdate(bridge)
-
-		case sig := <-shutdown:
-			log.Printf("\n🛑 Received signal: %v", sig)
-			log.Println("🧹 Cleaning up...")
-
-			// Clear Discord presence before exit
-			bridge.clear(StateNotRunning)
-			bridge.disconnect()
-
-			log.Println("👋 Goodbye!")
-			os.Exit(0)
+		case <-ctx.Done():
+			return
 		}
 	}
 }
 
-// pollAndUpdate checks Apple Music state and updates Discord accordingly
-func pollAndUpdate(bridge *Bridge) {
-	if !bridge.client.Connected() {
-		bridge.disconnect()
-		if err := bridge.client.Login(); err != nil {
+func (b *Bridge) poll(ctx context.Context, read func(context.Context) (PlayerState, Track, error)) {
+	if !b.client.Connected() {
+		b.disconnect()
+		if err := b.client.Login(); err != nil {
 			return
 		}
 	}
-	state, err := GetPlayerState()
+	state, track, err := read(ctx)
 	if err != nil {
+		log.Printf("Cannot read Music: %v", err)
+		b.clear(StateNotRunning)
 		return
 	}
 	if state != StatePlaying {
-		bridge.clear(state)
+		b.clear(state)
 		return
 	}
-	track, err := GetCurrentTrack()
-	if err != nil {
-		log.Printf("Error getting track info: %v", err)
-		return
-	}
-	bridge.update(*track, time.Now())
+	b.update(track, time.Now())
 }
